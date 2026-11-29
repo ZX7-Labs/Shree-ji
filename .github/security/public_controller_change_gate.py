@@ -71,7 +71,10 @@ def trusted_guard_bootstrap(path, old, new, markers):
 
 # Independently reviewed first installation only. Subsequent edits remain
 # subject to the ordinary workflow authority-change denial.
+# Owner-authorized routine development installation is a separate scope.
+# It grants no independent acceptance and no permission to alter other workflows.
 REVIEWED_FIRST_INSTALL_SHA256 = {
+    ".github/workflows/routine-native-e2e.yml": "658712fc02321898304834781f8ebff6108bb0bac39a8db7a82e003c56dfc474",
     ".github/workflows/exact-candidate-verification.yml": "f6001132784b59a87f782a1daa84a29e9d0ccf97830695f3d7dc1bd8f3f684c1",
     ".github/workflows/exact-candidate-canonical.yml": "c62dc19615e3b00634b14bf22d3e2664b6f4dce46d72b95d4c4dbc43f17bb885",
 }
@@ -142,7 +145,9 @@ def analyze(before,after):
             continue
         if now is None:
             deleted+=1
-            continue  # removing legacy write power is allowed
+            if path in {".github/security/public_controller_change_gate.py", ".github/workflows/opaque-public-controller-new-authority-guard-20261109.yml"}:
+                denied.append("SECURITY_CONTROLLER_REMOVAL_REQUIRES_OWNER_POLICY_MIGRATION")
+            continue  # removing other legacy write power is allowed
         if old is None:
             added+=1
         else:
@@ -283,6 +288,25 @@ def self_test():
         _old,_new,{**_pins,"c.yml":(_pins["c.yml"][0],"1"*64)}
     ):
         raise ValueError("owner recovery new hash mutation admitted")
+    # Exercise the exact owner-authorized routine workflow when installed.
+    native_path = ".github/workflows/routine-native-e2e.yml"
+    installed = Path(__file__).resolve().parents[1] / "workflows" / "routine-native-e2e.yml"
+    if installed.is_file():
+        data = installed.read_bytes()
+        if not reviewed_verifier_install(native_path, None, data):
+            raise ValueError("routine native pinned bytes drift")
+        if analyze({}, {native_path: data})[0]:
+            raise ValueError("owner-authorized routine install denied")
+        for modified in (data + b" ", data + b"\nsecrets.PRIVATE_WRITE_TOKEN\n"):
+            if not analyze({}, {native_path: modified})[0]:
+                raise ValueError("routine native mutation admitted")
+        if not analyze({native_path: data}, {native_path: data + b" "})[0]:
+            raise ValueError("routine native unreviewed update admitted")
+        print("LAS_CHANGE_GUARD_ROUTINE_NATIVE_PIN=PASS")
+    for protected_path in (".github/security/public_controller_change_gate.py",
+                           ".github/workflows/opaque-public-controller-new-authority-guard-20261109.yml"):
+        if not analyze({protected_path: b"protected"}, {})[0]:
+            raise ValueError("trusted guard removal admitted")
     print("LAS_CHANGE_GUARD_RECOVERY_ADVERSARIAL_CASES=11")
     print("LAS_CHANGE_GUARD_RECOVERY_FIXTURES=PASS")
     print("LAS_CHANGE_GUARD_MUTATION_CASES="+str(len(cases)))
