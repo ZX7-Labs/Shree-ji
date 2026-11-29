@@ -75,6 +75,7 @@ def trusted_guard_bootstrap(path, old, new, markers):
 # It grants no independent acceptance and no permission to alter other workflows.
 REVIEWED_FIRST_INSTALL_SHA256 = {
     ".github/workflows/routine-native-e2e.yml": "a66ce84f7fe15a2447134983ce1ca5823d6d21a2ded5afcafe729bd30eab9333",
+    ".github/workflows/routine-formal-remainder.yml": "581fe5e5c1c997bcfbb08ebe4cd0ee212e9486e37b41ead8b1796f754c6314d8",
     ".github/workflows/exact-candidate-verification.yml": "f6001132784b59a87f782a1daa84a29e9d0ccf97830695f3d7dc1bd8f3f684c1",
     ".github/workflows/exact-candidate-canonical.yml": "c62dc19615e3b00634b14bf22d3e2664b6f4dce46d72b95d4c4dbc43f17bb885",
 }
@@ -288,21 +289,23 @@ def self_test():
         _old,_new,{**_pins,"c.yml":(_pins["c.yml"][0],"1"*64)}
     ):
         raise ValueError("owner recovery new hash mutation admitted")
-    # Exercise the exact owner-authorized routine workflow when installed.
-    native_path = ".github/workflows/routine-native-e2e.yml"
-    installed = Path(__file__).resolve().parents[1] / "workflows" / "routine-native-e2e.yml"
-    if installed.is_file():
-        data = installed.read_bytes()
-        if not reviewed_verifier_install(native_path, None, data):
-            raise ValueError("routine native pinned bytes drift")
-        if analyze({}, {native_path: data})[0]:
-            raise ValueError("owner-authorized routine install denied")
-        for modified in (data + b" ", data + b"\nsecrets.PRIVATE_WRITE_TOKEN\n"):
-            if not analyze({}, {native_path: modified})[0]:
-                raise ValueError("routine native mutation admitted")
-        if not analyze({native_path: data}, {native_path: data + b" "})[0]:
-            raise ValueError("routine native unreviewed update admitted")
-        print("LAS_CHANGE_GUARD_ROUTINE_NATIVE_PIN=PASS")
+    # Exercise exact owner-authorized routine workflows when installed.
+    for filename, scope in (("routine-native-e2e.yml", "NATIVE"),
+                            ("routine-formal-remainder.yml", "FORMAL")):
+        routine_path = ".github/workflows/" + filename
+        installed = Path(__file__).resolve().parents[1] / "workflows" / filename
+        if installed.is_file():
+            data = installed.read_bytes()
+            if not reviewed_verifier_install(routine_path, None, data):
+                raise ValueError("routine pinned bytes drift")
+            if analyze({}, {routine_path: data})[0]:
+                raise ValueError("owner-authorized routine install denied")
+            for modified in (data + b" ", data + b"\nsecrets.PRIVATE_WRITE_TOKEN\n"):
+                if not analyze({}, {routine_path: modified})[0]:
+                    raise ValueError("routine mutation admitted")
+            if not analyze({routine_path: data}, {routine_path: data + b" "})[0]:
+                raise ValueError("routine unreviewed update admitted")
+            print("LAS_CHANGE_GUARD_ROUTINE_" + scope + "_PIN=PASS")
     for protected_path in (".github/security/public_controller_change_gate.py",
                            ".github/workflows/opaque-public-controller-new-authority-guard-20261109.yml"):
         if not analyze({protected_path: b"protected"}, {})[0]:
