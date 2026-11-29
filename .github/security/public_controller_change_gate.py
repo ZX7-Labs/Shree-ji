@@ -74,7 +74,7 @@ def trusted_guard_bootstrap(path, old, new, markers):
 # Owner-authorized routine development installation is a separate scope.
 # It grants no independent acceptance and no permission to alter other workflows.
 REVIEWED_FIRST_INSTALL_SHA256 = {
-    ".github/workflows/routine-native-e2e.yml": "658712fc02321898304834781f8ebff6108bb0bac39a8db7a82e003c56dfc474",
+    ".github/workflows/routine-native-e2e.yml": "a66ce84f7fe15a2447134983ce1ca5823d6d21a2ded5afcafe729bd30eab9333",
     ".github/workflows/exact-candidate-verification.yml": "f6001132784b59a87f782a1daa84a29e9d0ccf97830695f3d7dc1bd8f3f684c1",
     ".github/workflows/exact-candidate-canonical.yml": "c62dc19615e3b00634b14bf22d3e2664b6f4dce46d72b95d4c4dbc43f17bb885",
 }

@@ -70,6 +70,34 @@ jobs:
                   env = dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", REQUEST_REF_PROOF=allowed, REQUEST_REVISION_PROOF=test_proof)
                   if (subprocess.run(["bash", "-c", parser], cwd=directory, env=env, capture_output=True).returncode == 0) != expected:
                       raise SystemExit("dispatch parser regression")
+          phase_match = re.search(r"(?ms)^          phase\(\) \{\n(.*?)^          \}$", source)
+          if not phase_match:
+              raise SystemExit("missing phase function")
+          phase = "set -euo pipefail\n" + "phase() {\n" + textwrap.dedent(phase_match.group(1)) + "}\n"
+          fixtures = [
+              ("root-ffi feature requires gprbuild", 101, "ADA_TOOLCHAIN_MISSING"),
+              ("Root Authority Ada bridge build failed", 101, "ADA_BUILD_FAILURE"),
+              ("error[E0123]: synthetic", 101, "RUST_COMPILER_ERROR"),
+              ("test result: FAILED", 101, "TEST_FAILURE"),
+              ("Operation not permitted", 1, "HOST_PERMISSION"),
+              ("synthetic unknown", 2, "UNCLASSIFIED"),
+              ("synthetic success", 0, None),
+          ]
+          with tempfile.TemporaryDirectory() as directory:
+              for line, code, kind in fixtures:
+                  env = dict(os.environ, logdir=directory, SAMPLE=line, RESULT=str(code))
+                  body = phase + """if phase CHECK bash -c 'printf "%s\\n" "$SAMPLE"; exit "$RESULT"'; then exit 0; else exit "$?"; fi\n"""
+                  result = subprocess.run(["bash", "-c", body], env=env, capture_output=True, text=True)
+                  if result.returncode != code or line in result.stdout or result.stderr:
+                      raise SystemExit("phase result or disclosure regression")
+                  if kind is None:
+                      if result.stdout.strip() != "LAS_ROUTINE_NATIVE_CHECK=PASS":
+                          raise SystemExit("success marker regression")
+                  elif ("LAS_ROUTINE_NATIVE_CHECK_CLASS="+kind not in result.stdout or
+                        "LAS_ROUTINE_NATIVE_CHECK_EXIT="+str(code) not in result.stdout or
+                        not re.search(r"LAS_ROUTINE_NATIVE_CHECK_LOG_SHA256=[0-9a-f]{64}", result.stdout)):
+                      raise SystemExit("failure classification regression")
+          print("LAS_ROUTINE_NATIVE_DIAGNOSTIC_CASES=7 PASS")
           print("LAS_ROUTINE_NATIVE_PARSER_CASES=14 PASS")
           print("LAS_ROUTINE_NATIVE_BASH_BLOCKS="+str(len(blocks))+" PASS")
           PY
