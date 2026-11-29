@@ -1,0 +1,7 @@
+# Owner-authorized routine formal migration
+
+Formal development verification is independent of native execution and does not require a new external reviewer for each run. The exact workflow is pinned by SHA-256 581fe5e5c1c997bcfbb08ebe4cd0ee212e9486e37b41ead8b1796f754c6314d8; the prior native pin and original signed lanes remain unchanged. The frozen ten-profile scope and private executor/source commitments are unchanged from the existing reviewed draft. This grants no independent product or release acceptance.
+
+Owner/main-only dispatch or data-only push; a single recipient preflight must pass before allocating any private checkout or ten-profile matrix. Individual jobs retain recipient revalidation, exact source binding, pinned TLC and 350-minute cap. Up to ten independent jobs may run concurrently, subject to GitHub limits. Only ciphertext, fixed profile status and receipt/ciphertext digests are public. A missing, invalid or expired recipient fails closed. No private package write permission or public raw evidence is introduced.
+
+Actual recipient certificate, approved DER fingerprint and owner-controlled recoverable decryption are NOT provisioned/verified by this migration. The synthetic preflight tests encryption and decryption only with a disposable test key. Do not run the private matrix until the real recipient is configured and recovery custody confirmed. No formal profile pass is claimed.

@@ -1,0 +1,86 @@
+name: Owner routine formal migration preflight (synthetic evidence only)
+
+on:
+  push:
+    branches: [review/owner-routine-formal-policy-20261129-v1]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Check exact policy fixtures in both Python modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B .github/security/public_controller_change_gate.py --self-test
+          python3 -O -I -B .github/security/public_controller_change_gate.py --self-test
+      - name: Check actual formal shell blocks and synthetic recipient admission and recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import hashlib, io, os, pathlib, re, subprocess, tarfile, tempfile, textwrap
+          source = pathlib.Path(".github/workflows/routine-formal-remainder.yml").read_text()
+          blocks = [textwrap.dedent(x) for x in re.findall(r"(?m)^        run: \|\n((?:          [^\n]*\n|\n)+)", source)]
+          if len(blocks) != 7:
+              raise SystemExit("wrong shell block count")
+          for block in blocks:
+              subprocess.run(["bash", "-n"], input=block, text=True, check=True)
+          admission = blocks[0]
+          encryption = next(b for b in blocks if "las-formal.cms.pending" in b)
+          with tempfile.TemporaryDirectory() as temp:
+              root = pathlib.Path(temp)
+              key, cert = root/"test.key", root/"test.pem"
+              subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                              "-subj", "/CN=synthetic-fixture", "-keyout", str(key), "-out", str(cert)],
+                             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              pem = cert.read_text()
+              der = subprocess.check_output(["openssl", "x509", "-in", str(cert), "-outform", "DER"])
+              fingerprint = hashlib.sha256(der).hexdigest()
+              for label, cert_text, pin, expected in [
+                  ("valid", pem, fingerprint, True), ("missing", "", "", False),
+                  ("missing-pin", pem, "", False), ("wrong-pin", pem, "0"*64, False),
+                  ("invalid-pem", "not a certificate", fingerprint, False),
+                  ("invalid-pin-shape", pem, "bad", False),
+              ]:
+                  env = dict(os.environ, RUNNER_TEMP=temp, RECIPIENT_PEM=cert_text, RECIPIENT_SHA256=pin)
+                  result = subprocess.run(["bash", "-c", admission], env=env, capture_output=True, text=True)
+                  if (result.returncode == 0) != expected or "BEGIN CERTIFICATE" in result.stdout:
+                      raise SystemExit("recipient regression: "+label)
+              work = root/"private"
+              (work/"result").mkdir(parents=True)
+              (work/"recipient.pem").write_text(pem)
+              payload = b'{"synthetic":"private evidence fixture"}\n'
+              (work/"result/receipt.json").write_bytes(payload)
+              envfile = root/"github-env"
+              env = dict(os.environ, LAS_FORMAL_WORK=str(work), RUNNER_TEMP=temp,
+                         RECIPIENT_SHA256=fingerprint, GITHUB_ENV=str(envfile))
+              result = subprocess.run(["bash", "-c", encryption], env=env, capture_output=True, text=True)
+              if result.returncode or "private evidence fixture" in result.stdout:
+                  raise SystemExit("ciphertext sealing regression")
+              cipher = root/"las-formal.cms"
+              if not cipher.is_file() or payload in cipher.read_bytes() or "LAS_FORMAL_CIPHERTEXT=ready" not in envfile.read_text():
+                  raise SystemExit("ciphertext admission regression")
+              raw = subprocess.check_output(["openssl", "cms", "-decrypt", "-inform", "DER",
+                                             "-in", str(cipher), "-recip", str(cert), "-inkey", str(key)])
+              with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+                  if archive.extractfile("result/receipt.json").read() != payload:
+                      raise SystemExit("synthetic recovery mismatch")
+              env["RECIPIENT_SHA256"] = "0"*64
+              cipher.unlink()
+              envfile.unlink()
+              rejected = subprocess.run(["bash", "-c", encryption], env=env, capture_output=True)
+              if rejected.returncode == 0 or cipher.exists() or envfile.exists():
+                  raise SystemExit("wrong recipient encryption admitted")
+          print("LAS_ROUTINE_FORMAL_RECIPIENT_CASES=6 PASS")
+          print("LAS_ROUTINE_FORMAL_CIPHERTEXT_ROUNDTRIP=PASS_SYNTHETIC_ONLY")
+          print("LAS_ROUTINE_FORMAL_WRONG_PIN_SEAL=DENIED")
+          print("LAS_ROUTINE_FORMAL_BASH_BLOCKS=7 PASS")
+          PY
