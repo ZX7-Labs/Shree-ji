@@ -175,19 +175,6 @@ jobs:
               fi
               echo "LAS_ROUTINE_NATIVE_${name}_CLASS=$kind"
               echo "LAS_ROUTINE_NATIVE_${name}_LOG_SHA256=$(sha256sum "$logdir/$name.log" | cut -d' ' -f1)"
-              # The private Linux verifier emits a finite, source-owned
-              # classifier. Only a literal allowlisted label may leave its
-              # otherwise private log; never print a matching untrusted line.
-              # This remains diagnostic-only: the original failure code and
-              # every mandatory verification gate remain unchanged.
-              if [[ "$name" == LINUX ]]; then
-                for subtype in SERVICE_NOT_SERVING ACCEPT_EOF ACCEPT_TIMEOUT ACCEPT_RESET ACCEPT_IO_OTHER ADMIT_CLOSED ADMIT_AUTHORITY ADMIT_SERVICE ADMIT_IO_EOF ADMIT_IO_TIMEOUT ADMIT_IO_RESET ADMIT_IO_OTHER ADMIT_FRAME ADMIT_FRAME_BUDGET ADMIT_POISONED ADMIT_CONFIG ADMIT_PEER_CREDENTIAL ADMIT_PEER_POLICY; do
-                  if grep -Fqx "LAS_NATIVE_COMMISSIONED_INGRESS_SUBTYPE=$subtype" "$logdir/$name.log"; then
-                    echo "LAS_ROUTINE_NATIVE_LINUX_INGRESS_SUBTYPE=$subtype"
-                    break
-                  fi
-                done
-              fi
               return "$rc"
             fi
           }
