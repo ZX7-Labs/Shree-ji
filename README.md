@@ -1,0 +1,11 @@
+# Shree-ji — Living Assurance verification controller
+
+**PUBLIC VERIFICATION INFRASTRUCTURE, NOT THE PRIVATE PRODUCT REPOSITORY.** This repository runs owner-controlled, source-pinned checks without intentionally publishing private source, execution traces, credentials or effect/observer evidence. A successful workflow is **not** a product-release certificate.
+
+**Start here:** [Engineering handoff and complete-capability operating contract](LIVING_ASSURANCE_ENGINEERING_HANDOFF.md). AI/coding assistants: also read [AGENTS.md](AGENTS.md), then recover the current authorized private repository branch, its AGENTS/STATUS/WORK/STRATEGY/DECISIONS, and exact verification receipts. Do not treat this public document, older private summaries, or your chat memory as the current code state.
+
+**Owner directive, 9 December 2026:** eliminate **all speculative patchwork**. Diagnose original causes, research the owning contract, and deliver **one complete, integrated, independently testable capability** rather than accumulating small components, commits, status-code changes or more dashboards. Work on A Root first, then B Reality, C Intent, D Guardians, E Adaptive Defence and F Evolution, integrating the dependencies required for genuine completion. Continue independent high-value work during source-frozen verification.
+
+**Latest observed public native gate:** [run #48210460078](https://github.com/ZX7-Labs/Shree-ji/actions/runs/48210460078) completed **FAIL** on 9 December 2026: Rust checks, Ada integration, six Rust test configurations and Clippy PASS; privileged Linux exit **220**, pinned format exit **1**, gate FAIL. This is a source-specific historical observation, **not** a live release statement; re-read the run and private STATUS before action. Original failure details are protected; do not infer a root cause from 220. Formal/independent final acceptance remains OPEN.
+
+**Security boundary:** Leave protected workflows, opaque trigger markers, evidence custody and historical run references intact unless an authorized, dependency-reviewed removal proves safe. Do not copy private refs, SHAs, logs, paths or code to this public repository. Owner approval is required for protected promotion, irreversible cleanup, external effects, public source disclosure or spending.
