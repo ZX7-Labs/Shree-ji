@@ -23,12 +23,16 @@ jobs:
           ref_hash="$(awk -F= '$1=="TARGET_REF_HASH"{print $2}' RUN_CARGO_DIAGNOSTIC)"
           proof="$(awk -F= '$1=="EXPECTED_PRIVATE_SNAPSHOT_PROOF"{print $2}' RUN_CARGO_DIAGNOSTIC)"
           feature_mode="$(awk -F= '$1=="FEATURE_MODE"{print $2}' RUN_CARGO_DIAGNOSTIC)"
+          stage="$(awk -F= '$1=="DIAGNOSTIC_STAGE"{print $2}' RUN_CARGO_DIAGNOSTIC)"
+          if [[ -z "$stage" ]]; then stage=check; fi
+          [[ "$stage" == "check" || "$stage" == "test-link" || "$stage" == "clippy" ]]
           [[ "$ref_hash" =~ ^[0-9a-f]{64}$ ]]
           [[ "$proof" =~ ^[0-9a-f]{64}$ ]]
           [[ "$feature_mode" == "default" || "$feature_mode" == "all" ]]
           echo "TARGET_REF_HASH=$ref_hash" >> "$GITHUB_ENV"
           echo "EXPECTED_PRIVATE_SNAPSHOT_PROOF=$proof" >> "$GITHUB_ENV"
           echo "FEATURE_MODE=$feature_mode" >> "$GITHUB_ENV"
+          echo "DIAGNOSTIC_STAGE=$stage" >> "$GITHUB_ENV"
 
       - name: Checkout exact hidden private revision
         shell: bash
@@ -83,12 +87,93 @@ jobs:
           json="$RUNNER_TEMP/cargo.jsonl"
           feature_args=()
           if [[ "$FEATURE_MODE" == "all" ]]; then feature_args=(--all-features); fi
+          stderr="$RUNNER_TEMP/cargo-stderr.private"
+          if [[ "$DIAGNOSTIC_STAGE" == "clippy" ]]; then
+            rustup component add --toolchain 1.98.1 clippy >/dev/null 2>&1
+          fi
           set +e
-          RUSTFLAGS=-Dwarnings cargo +1.98.1 check --locked --all-targets "${feature_args[@]}" --message-format=json >"$json" 2>/dev/null
+          case "$DIAGNOSTIC_STAGE" in
+            check)
+              RUSTFLAGS=-Dwarnings cargo +1.98.1 check --locked --all-targets "${feature_args[@]}" --message-format=json >"$json" 2>"$stderr" ;;
+            test-link)
+              RUSTFLAGS=-Dwarnings cargo +1.98.1 test --locked --all-targets "${feature_args[@]}" --no-run --message-format=json >"$json" 2>"$stderr" ;;
+            clippy)
+              RUSTFLAGS=-Dwarnings cargo +1.98.1 clippy --locked --all-targets "${feature_args[@]}" --message-format=json -- -D warnings >"$json" 2>"$stderr" ;;
+          esac
           rc=$?
           set -e
           echo "LAS_DIAG_FEATURE_MODE=$FEATURE_MODE"
+          echo "LAS_DIAG_STAGE=$DIAGNOSTIC_STAGE"
           echo "LAS_DIAG_CARGO_RC=$rc"
+          if [[ "$DIAGNOSTIC_STAGE" != "check" ]]; then
+            python3 - "$json" "$stderr" "$rc" <<'PY_CLASSIFY'
+          import json
+          import re
+          import sys
+
+          json_path, stderr_path, exit_code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          # Read no more than 8 MiB, and print only fixed public-safe classes
+          # and compiler lint IDs. Do not echo source, paths, test IDs or logs.
+          observations = []
+          errors = 0
+          try:
+              with open(json_path, "rb") as stream:
+                  data = stream.read(8_000_001)
+              if len(data) <= 8_000_000:
+                  for raw in data.splitlines():
+                      try:
+                          obj = json.loads(raw)
+                      except (ValueError, UnicodeError):
+                          continue
+                      if obj.get("reason") != "compiler-message":
+                          continue
+                      message = obj.get("message")
+                      if not isinstance(message, dict) or message.get("level") != "error":
+                          continue
+                      errors += 1
+                      body = str(message.get("message") or "")
+                      code = message.get("code") or {}
+                      code = code.get("code") if isinstance(code, dict) else None
+                      if re.search(r"linking with .{0,100} failed|linker .{0,100} not found|undefined reference", body, re.I):
+                          kind = "LINKER_FAILURE"
+                      elif "failed to run custom build command" in body or "gprbuild" in body:
+                          kind = "BUILD_SCRIPT_FAILURE"
+                      elif isinstance(code, str) and code.startswith("clippy::"):
+                          kind = "CLIPPY_LINT"
+                      else:
+                          kind = "RUST_COMPILER_ERROR"
+                      ident = code if isinstance(code, str) and re.fullmatch(r"E[0-9]{4}|clippy::[a-z][a-z0-9_]{0,50}", code) else "NO_CODE"
+                      observations.append((kind, ident))
+              else:
+                  observations.append(("UNKNOWN", "NO_CODE"))
+          except (OSError, ValueError):
+              observations.append(("UNKNOWN", "NO_CODE"))
+          try:
+              with open(stderr_path, "rb") as stream:
+                  stderr = stream.read(1_000_001)
+              if len(stderr) <= 1_000_000 and not observations:
+                  if b"failed to run custom build command" in stderr or b"gprbuild" in stderr:
+                      observations.append(("BUILD_SCRIPT_FAILURE", "NO_CODE"))
+                  elif re.search(rb"linking with .{0,100} failed|linker .{0,100} not found|undefined reference", stderr, re.I):
+                      observations.append(("LINKER_FAILURE", "NO_CODE"))
+          except OSError:
+              pass
+          if exit_code == 0:
+              result = ("PASS", "NO_ERROR", "NO_CODE")
+          elif len(observations) == 1:
+              result = ("FAIL", *observations[0])
+          elif observations and all(item[0] == observations[0][0] for item in observations):
+              result = ("FAIL", observations[0][0], "MULTIPLE")
+          else:
+              result = ("FAIL", "UNKNOWN", "NO_CODE")
+          print("LAS_DIAG_STAGE_RESULT=" + result[0])
+          print("LAS_DIAG_ROOT_CLASS=" + result[1])
+          print("LAS_DIAG_FIRST_CODE=" + result[2])
+          print("LAS_DIAG_ERROR_COUNT_BOUND=" + ("MANY" if errors > 9 else str(errors)))
+          PY_CLASSIFY
+            rm -f "$json" "$stderr"
+            exit 0
+          fi
           python3 - "$json" "$RUNNER_TEMP/private-target" <<'PY'
           import hashlib, json, os, re, sys
           path, root = sys.argv[1], os.path.realpath(sys.argv[2])
