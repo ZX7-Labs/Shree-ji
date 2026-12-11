@@ -1,0 +1,29 @@
+name: Public diagnostic helper synthetic tests (no private access)
+
+on:
+  push:
+    branches: [work/d-secure-native-first-error-20261212]
+    paths:
+      - .github/workflows/verify-native-diagnostic-tests.yml
+      - tools/native_failure_evidence.py
+      - tests/test_native_failure_evidence.py
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    if: ${{ github.repository == 'ZX7-Labs/Shree-ji' && github.ref == 'refs/heads/work/d-secure-native-first-error-20261212' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout public diagnostic test branch without persistent token
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Run actual Python/OpenSSL owner-encryption positive and negative tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -v
+          echo "LAS_PUBLIC_DIAGNOSTIC_HELPER_TESTS=PASS"
