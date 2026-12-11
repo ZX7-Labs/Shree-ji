@@ -2,7 +2,7 @@ name: Public diagnostic helper synthetic tests (no private access)
 
 on:
   push:
-    branches: [work/d-secure-native-first-error-20261212]
+    branches: [main, work/d-secure-native-first-error-20261212]
     paths:
       - .github/workflows/verify-native-diagnostic-tests.yml
       - tools/native_failure_evidence.py
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   synthetic:
-    if: ${{ github.repository == 'ZX7-Labs/Shree-ji' && github.ref == 'refs/heads/work/d-secure-native-first-error-20261212' }}
+    if: ${{ github.repository == 'ZX7-Labs/Shree-ji' && (github.ref == 'refs/heads/work/d-secure-native-first-error-20261212' || (github.ref == 'refs/heads/main' && github.ref_protected)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
