@@ -142,6 +142,7 @@ jobs:
           printf 'GPRBUILD=%s\n' "$RUNNER_TEMP/gprbuild-via-alire" >> "$GITHUB_ENV"
 
       - name: Run native integration and matrix
+        id: native
         shell: bash
         env:
           RUSTFLAGS: -Dwarnings
@@ -220,6 +221,37 @@ jobs:
             echo "LAS_ROUTINE_NATIVE_GATE=FAIL"
           fi
           exit "$status"
+
+      # Original native stderr/stdout is intentionally NEVER printed publicly.
+      # Seal only the already-failed frozen source run to a pinned owner recipient
+      # BEFORE the unconditional cleanup of the ephemeral private log directory.
+      - name: Seal private failure evidence for owner-only recovery
+        id: encrypt_diagnostics
+        if: ${{ always() && steps.native.outcome == 'failure' }}
+        shell: bash
+        env:
+          LAS_NATIVE_RECIPIENT_PEM: ${{ secrets.LAS_ROUTINE_EVIDENCE_RECIPIENT }}
+          LAS_NATIVE_RECIPIENT_SHA256: ${{ secrets.LAS_ROUTINE_EVIDENCE_RECIPIENT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B tools/native_failure_evidence.py \
+            --logs-dir "$LAS_ROUTINE_NATIVE_LOGS" \
+            --runner-temp "$RUNNER_TEMP" \
+            --source-proof "$LAS_BRIDGE_CHECKOUT_PROOF" \
+            --output "$RUNNER_TEMP/las-native-failure.cms"
+
+      # Public artifact contains AEAD-encrypted CMS ciphertext only.
+      # No plaintext output, private source, raw traceback, or private key.
+      - name: Upload owner-encrypted native diagnostic
+        if: ${{ always() && steps.encrypt_diagnostics.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: encrypted-native-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/las-native-failure.cms
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
 
       - name: Remove private checkout and raw logs
         if: always()
