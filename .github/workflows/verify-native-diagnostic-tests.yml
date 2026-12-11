@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/verify-native-diagnostic-tests.yml
       - tools/native_failure_evidence.py
+      - tools/const_generic_inference_probe.sh
       - tests/test_native_failure_evidence.py
 
 permissions:
@@ -27,3 +28,10 @@ jobs:
           set -euo pipefail
           python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -v
           echo "LAS_PUBLIC_DIAGNOSTIC_HELPER_TESTS=PASS"
+
+      - name: Independently reproduce and fix public Rust const-generic type inference pattern
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal
+          bash tools/const_generic_inference_probe.sh
