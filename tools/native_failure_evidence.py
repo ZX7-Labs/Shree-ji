@@ -50,7 +50,7 @@ def _temp_file(directory: Path) -> Path:
     return Path(name)
 
 
-def _check_inputs(logs: Path, runner: Path, output: Path, proof: str) -> None:
+def _check_inputs(logs: Path, runner: Path, output: Path, proof: str) -> tuple[int, int, int, int]:
     if not re.fullmatch(r"[0-9a-f]{64}", proof):
         raise Refusal("invalid source proof")
     if not runner.is_dir() or not stat.S_ISDIR(os.lstat(runner).st_mode):
@@ -64,13 +64,21 @@ def _check_inputs(logs: Path, runner: Path, output: Path, proof: str) -> None:
         raise Refusal("log directory identity or private mode invalid")
     if output.parent != runner or output.suffix != ".cms" or output.exists() or output.is_symlink():
         raise Refusal("output is not fresh trusted ciphertext destination")
+    # Preserve the exact preflight directory identity for the later held-fd
+    # read. O_NOFOLLOW alone does not reject a replaced *real* directory.
+    return (meta.st_dev, meta.st_ino, meta.st_uid, stat.S_IMODE(meta.st_mode))
 
 
-def _open_logs(logs: Path) -> list[tuple[str, bytes]]:
+def _open_logs(logs: Path, expected_directory: tuple[int, int, int, int]) -> list[tuple[str, bytes]]:
     directory_fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     records: list[tuple[str, bytes]] = []
     used = 0
     try:
+        opened = os.fstat(directory_fd)
+        if (not stat.S_ISDIR(opened.st_mode)
+                or (opened.st_dev, opened.st_ino, opened.st_uid,
+                    stat.S_IMODE(opened.st_mode)) != expected_directory):
+            raise Refusal("native log directory rebound after private preflight")
         for name in sorted(ALLOWED):
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
@@ -117,7 +125,7 @@ def _add_bytes(tar: tarfile.TarFile, name: str, body: bytes) -> None:
 
 def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
                  recipient: str, recipient_sha256: str) -> str:
-    _check_inputs(logs, runner, output, proof)
+    validated_log_directory = _check_inputs(logs, runner, output, proof)
     if not recipient or not re.fullmatch(r"[0-9a-f]{64}", recipient_sha256):
         raise Refusal("approved evidence recipient unavailable")
     temps: list[Path] = []
@@ -131,7 +139,7 @@ def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
         _execute(["openssl", "x509", "-in", str(cert), "-noout", "-checkend", "21600"])
         _execute(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
 
-        records = _open_logs(logs)
+        records = _open_logs(logs, validated_log_directory)
         archive = _temp_file(runner)
         temps.append(archive)
         receipt = {
