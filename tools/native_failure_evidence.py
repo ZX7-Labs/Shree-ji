@@ -174,7 +174,8 @@ def main() -> int:
                               args.source_proof,
                               os.environ.get("LAS_NATIVE_RECIPIENT_PEM", ""),
                               os.environ.get("LAS_NATIVE_RECIPIENT_SHA256", ""))
-    except (OSError, ValueError, UnicodeError, Refusal):
+    except Exception:
+        # Raw private paths/messages must NEVER escape through Python tracebacks.
         print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=REFUSED", file=sys.stderr)
         return 2
     print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=READY")
