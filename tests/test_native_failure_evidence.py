@@ -1,0 +1,125 @@
+"""First-party tests for ciphertext-only private diagnostic archival."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "native_failure_evidence.py"
+
+
+class NativeFailureEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.logs = self.root / "las-native.testing123"
+        self.logs.mkdir(mode=0o700)
+        self.proof = "a" * 64
+        self.cert = self.root / "recipient.pem"
+        self.key = self.root / "recipient.key"
+        result = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                                 "-nodes", "-days", "2", "-subj", "/CN=Native Failure Recipient",
+                                 "-keyout", str(self.key), "-out", str(self.cert)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        der = subprocess.check_output(["openssl", "x509", "-in", str(self.cert), "-outform", "DER"])
+        self.fingerprint = hashlib.sha256(der).hexdigest()
+        self.output = self.root / "native-failure.cms"
+
+    def run_pack(self, **overrides):
+        env = os.environ.copy()
+        env.update({"LAS_NATIVE_RECIPIENT_PEM": self.cert.read_text(),
+                    "LAS_NATIVE_RECIPIENT_SHA256": self.fingerprint})
+        env.update(overrides.pop("env", {}))
+        command = [sys.executable, "-I", "-B", str(SCRIPT),
+                   "--logs-dir", str(self.logs), "--runner-temp", str(self.root),
+                   "--source-proof", overrides.pop("proof", self.proof),
+                   "--output", str(self.output)]
+        self.assertFalse(overrides)
+        return subprocess.run(command, capture_output=True, text=True, env=env)
+
+    def test_real_encrypted_bundle_recovers_exact_logs_and_bound_proof(self):
+        raw = b"secret file/test path and first error, must never be public\n" * 3
+        (self.logs / "TEST_default.log").write_bytes(raw)
+        (self.logs / "CLIPPY.log").write_bytes(b"private clippy diagnostic\n")
+        result = self.run_pack()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=READY", result.stdout)
+        self.assertNotIn("secret file", result.stdout + result.stderr)
+        cipher = self.output.read_bytes()
+        self.assertNotIn(b"secret file", cipher)
+        recovered = subprocess.check_output(["openssl", "cms", "-decrypt", "-inform", "DER",
+                                            "-in", str(self.output), "-recip", str(self.cert),
+                                            "-inkey", str(self.key)])
+        with tarfile.open(fileobj=io.BytesIO(recovered), mode="r:gz") as archive:
+            files = archive.getnames()
+            self.assertEqual(files, ["receipt.json", "CLIPPY.log", "TEST_default.log"])
+            receipt = json.loads(archive.extractfile("receipt.json").read())
+            self.assertEqual(receipt["source_proof"], self.proof)
+            self.assertEqual(receipt["sha256"]["TEST_default.log"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(archive.extractfile("TEST_default.log").read(), raw)
+        self.assertEqual(sorted(x.name for x in self.root.glob(".native-evidence-*")), [])
+
+    def test_rejects_wrong_recipient_key_binding(self):
+        (self.logs / "TEST_default.log").write_text("private stacktrace")
+        result = self.run_pack(env={"LAS_NATIVE_RECIPIENT_SHA256": "0" * 64})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertNotIn("private stacktrace", result.stdout + result.stderr)
+
+    def test_rejects_unrecoverable_missing_recipient(self):
+        (self.logs / "CHECK.log").write_text("private failure text")
+        result = self.run_pack(env={"LAS_NATIVE_RECIPIENT_PEM": ""})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_symlinked_log_and_never_reads_private_other_tree(self):
+        private = self.root / "other-private.log"
+        private.write_text("must never be collected")
+        (self.logs / "CLIPPY.log").symlink_to(private)
+        result = self.run_pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertNotIn("must never", result.stdout + result.stderr)
+
+    def test_rejects_hardlinked_log(self):
+        private = self.root / "other-private.log"
+        private.write_text("protected")
+        os.link(private, self.logs / "CLIPPY.log")
+        result = self.run_pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_unexpected_output_preexistence(self):
+        (self.logs / "FORMAT.log").write_text("private diff")
+        self.output.write_bytes(b"do not clobber")
+        result = self.run_pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output.read_bytes(), b"do not clobber")
+
+    def test_rejects_source_proof_missing_or_not_sha256(self):
+        (self.logs / "FORMAT.log").write_text("private diff")
+        result = self.run_pack(proof="not-a-hash")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_log_directory_outside_runner_temp(self):
+        (self.logs / "FORMAT.log").write_text("private diff")
+        other = self.root / "elsewhere"
+        other.mkdir()
+        self.logs = other
+        result = self.run_pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
