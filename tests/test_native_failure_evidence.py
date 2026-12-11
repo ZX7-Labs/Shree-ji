@@ -139,5 +139,37 @@ class NativeFailureEvidenceTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+    def test_rejects_log_directory_rebinding_after_validation(self):
+        # The untrusted log path must designate the same private directory
+        # *at open time*. An attacker can replace that directory between the
+        # initial lstat and the open; path-only O_NOFOLLOW does not detect it.
+        import importlib.util
+        from unittest import mock
+
+        (self.logs / "TEST_default.log").write_bytes(b"original private phase output")
+        spec = importlib.util.spec_from_file_location("native_failure_evidence", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        actual_open_logs = module._open_logs
+        replaced = []
+
+        def swap_after_preflight(*args, **kwargs):
+            original = self.root / "retained-original-log-directory"
+            self.logs.rename(original)
+            self.logs.mkdir(mode=0o700)
+            (self.logs / "TEST_default.log").write_bytes(b"attacker-substituted phase")
+            replaced.append(original)
+            return actual_open_logs(*args, **kwargs)
+
+        with mock.patch.object(module, "_open_logs", side_effect=swap_after_preflight):
+            with self.assertRaises(module.Refusal):
+                module.pack_encrypt(
+                    self.logs, self.root, self.output, self.proof,
+                    self.cert.read_text(), self.fingerprint,
+                )
+        self.assertEqual(len(replaced), 1)
+        self.assertFalse(self.output.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
