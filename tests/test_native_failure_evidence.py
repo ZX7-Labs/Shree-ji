@@ -68,6 +68,24 @@ class NativeFailureEvidenceTests(unittest.TestCase):
             self.assertEqual(archive.extractfile("TEST_default.log").read(), raw)
         self.assertEqual(sorted(x.name for x in self.root.glob(".native-evidence-*")), [])
 
+    def test_unexpected_failure_cannot_emit_private_python_trace(self):
+        import contextlib
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("failure_evidence", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        args = ["native_failure_evidence.py", "--logs-dir", str(self.logs),
+                "--runner-temp", str(self.root), "--source-proof", self.proof,
+                "--output", str(self.output)]
+        stream = io.StringIO()
+        with mock.patch.object(sys, "argv", args), mock.patch.object(
+                module, "pack_encrypt", side_effect=RuntimeError("PRIVATE_SOURCE_OR_SECRET")):
+            with contextlib.redirect_stderr(stream):
+                self.assertEqual(module.main(), 2)
+        self.assertNotIn("PRIVATE_SOURCE_OR_SECRET", stream.getvalue())
+
     def test_rejects_wrong_recipient_key_binding(self):
         (self.logs / "TEST_default.log").write_text("private stacktrace")
         result = self.run_pack(env={"LAS_NATIVE_RECIPIENT_SHA256": "0" * 64})
