@@ -171,5 +171,77 @@ class NativeFailureEvidenceTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+    def test_root_spool_encrypts_and_prevents_untrusted_runner_mutation(self):
+        """Actual root-created owner spool must remain readable but not replaceable by runner UID."""
+        if os.geteuid() != 0:
+            self.skipTest("privileged Linux spool control runs under sudo in the synthetic workflow")
+        import importlib.util
+        import shutil
+        import stat
+
+        spec = importlib.util.spec_from_file_location("native_failure_evidence", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        original = b"PRIVATE FIRST ERROR ONLY INSIDE CMS\n"
+        (self.logs / "CLIPPY.log").write_bytes(original)
+        path = None
+        try:
+            path, digest = module.pack_encrypt_protected(
+                self.logs, self.root, self.proof,
+                self.cert.read_text(), self.fingerprint,
+            )
+            self.assertEqual(path.parent.parent, Path("/var/tmp"))
+            self.assertEqual(path.name, "native.cms")
+            self.assertEqual(path.stat().st_uid, 0)
+            self.assertEqual(path.parent.stat().st_uid, 0)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o711)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            recovered = subprocess.check_output([
+                "openssl", "cms", "-decrypt", "-inform", "DER",
+                "-in", str(path), "-recip", str(self.cert), "-inkey", str(self.key)
+            ])
+            with tarfile.open(fileobj=io.BytesIO(recovered), mode="r:gz") as archive:
+                self.assertEqual(archive.extractfile("CLIPPY.log").read(), original)
+
+            # The public uploader shares the unprivileged runner's UID.
+            # It must READ ciphertext; a concurrent same-UID process may not
+            # rewrite, unlink or path-swap it after the helper reports SHA.
+            script = """
+import os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+assert path.read_bytes()
+assert path.is_file()
+denied = 0
+for work in (lambda: path.open("r+b"),
+             lambda: path.unlink(),
+             lambda: path.parent.rename(path.parent.with_name("stolen-spool"))):
+    try:
+        value = work()
+        if hasattr(value, "close"):
+            value.close()
+    except PermissionError:
+        denied += 1
+print("UNTRUSTED_RUNNER_MUTATIONS_DENIED=" + str(denied))
+assert denied == 3
+"""
+            def drop_runner_privileges():
+                os.setgroups([])
+                os.setgid(65534)
+                os.setuid(65534)
+            child = subprocess.run(
+                [sys.executable, "-c", script, str(path)],
+                preexec_fn=drop_runner_privileges,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+            self.assertIn("UNTRUSTED_RUNNER_MUTATIONS_DENIED=3", child.stdout)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        finally:
+            if path is not None and path.parent.is_dir():
+                shutil.rmtree(path.parent)
+
+
 if __name__ == "__main__":
     unittest.main()
