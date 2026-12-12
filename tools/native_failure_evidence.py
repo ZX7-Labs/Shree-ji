@@ -60,7 +60,7 @@ def _check_inputs(logs: Path, runner: Path, output: Path, proof: str) -> tuple[i
             not re.fullmatch(r"las-native\.[A-Za-z0-9]+", logs.name)):
         raise Refusal("outside source-owned log directory")
     meta = os.lstat(logs)
-    if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
+    if (not stat.S_ISDIR(meta.st_mode)
             or stat.S_IMODE(meta.st_mode) & 0o077):
         raise Refusal("log directory identity or private mode invalid")
     protected = output.parent != runner
