@@ -243,5 +243,43 @@ assert denied == 3
                 shutil.rmtree(path.parent)
 
 
+    def test_root_spool_accepts_real_unprivileged_runner_owned_source_logs(self):
+        """Privileged encryption may read but must not re-own the existing runner logs."""
+        if os.geteuid() != 0:
+            self.skipTest("separate runner UID fixture requires privilege")
+        import importlib.util
+        import shutil
+
+        spec = importlib.util.spec_from_file_location("native_failure_evidence", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        runner = Path(tempfile.mkdtemp(prefix="ef-native-test-runner-", dir="/var/tmp"))
+        sealed = None
+        try:
+            logs = runner / "las-native.testing42"
+            logs.mkdir(mode=0o700)
+            raw = logs / "TEST_default.log"
+            raw.write_bytes(b"real unprivileged runner private assertion\n")
+            os.chown(raw, 65534, 65534)
+            os.chown(logs, 65534, 65534)
+            os.chown(runner, 65534, 65534)
+            os.chmod(runner, 0o700)
+            os.chmod(logs, 0o700)
+            sealed, digest = module.pack_encrypt_protected(
+                logs, runner, self.proof, self.cert.read_text(), self.fingerprint)
+            self.assertEqual(hashlib.sha256(sealed.read_bytes()).hexdigest(), digest)
+            recovered = subprocess.check_output([
+                "openssl", "cms", "-decrypt", "-inform", "DER",
+                "-in", str(sealed), "-recip", str(self.cert), "-inkey", str(self.key)])
+            with tarfile.open(fileobj=io.BytesIO(recovered), mode="r:gz") as archive:
+                self.assertEqual(archive.extractfile("TEST_default.log").read(),
+                                 b"real unprivileged runner private assertion\n")
+            self.assertEqual(raw.stat().st_uid, 65534)
+        finally:
+            if sealed is not None and sealed.parent.is_dir():
+                shutil.rmtree(sealed.parent)
+            shutil.rmtree(runner)
+
+
 if __name__ == "__main__":
     unittest.main()
