@@ -220,7 +220,9 @@ def pack_encrypt_protected(logs: Path, runner: Path, proof: str,
         # The enclosing /var/tmp sticky parent is root-owned, as validated by
         # _check_inputs. The unprivileged runner may read the file but cannot
         # rename this root-owned directory or replace the root-owned inode.
-        os.chmod(spool, 0o711)
+        # Upload-artifact enumerates the exact pathname through a glob.
+        # Root-owned 0755 permits traversal/listing, not runner UID writes.
+        os.chmod(spool, 0o755)
         directory_fd = os.open(spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(directory_fd)
