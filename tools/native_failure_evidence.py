@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -62,10 +63,32 @@ def _check_inputs(logs: Path, runner: Path, output: Path, proof: str) -> tuple[i
     if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
             or stat.S_IMODE(meta.st_mode) & 0o077):
         raise Refusal("log directory identity or private mode invalid")
-    if output.parent != runner or output.suffix != ".cms" or output.exists() or output.is_symlink():
+    protected = output.parent != runner
+    if protected:
+        # Root-only evidence spool. The real public uploader is unprivileged;
+        # an independently privileged *new inode* must be ciphertext-only and
+        # immutable to same-UID native children before the upload path is shown.
+        root = Path("/var/tmp")
+        if (os.geteuid() != 0 or output.parent.parent != root
+                or output.name != "native.cms"
+                or not re.fullmatch(r"las-native-evidence-[a-zA-Z0-9_]+", output.parent.name)):
+            raise Refusal("protected owner spool is not authorized")
+        anchor = os.lstat(root)
+        spool = os.lstat(output.parent)
+        if (not stat.S_ISDIR(anchor.st_mode) or anchor.st_uid != 0
+                or not (anchor.st_mode & stat.S_ISVTX)
+                or not stat.S_ISDIR(spool.st_mode) or spool.st_uid != 0
+                or stat.S_IMODE(spool.st_mode) != 0o700):
+            raise Refusal("protected spool ancestry/ownership invalid")
+    if (output.suffix != ".cms" or output.exists() or output.is_symlink()
+            or not protected and output.parent != runner):
         raise Refusal("output is not fresh trusted ciphertext destination")
-    # Preserve the exact preflight directory identity for the later held-fd
-    # read. O_NOFOLLOW alone does not reject a replaced *real* directory.
+    # Source runner is unprivileged even when the protected encryption
+    # helper is root-owned. Do not require the input logs to be root-owned:
+    # instead bind each log to the preflight log-directory owner via fd.
+    source_owner = os.lstat(runner).st_uid if protected else os.geteuid()
+    if meta.st_uid != source_owner:
+        raise Refusal("runner log owner changed")
     return (meta.st_dev, meta.st_ino, meta.st_uid, stat.S_IMODE(meta.st_mode))
 
 
@@ -87,7 +110,7 @@ def _open_logs(logs: Path, expected_directory: tuple[int, int, int, int]) -> lis
                 continue
             try:
                 meta = os.fstat(fd)
-                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != expected_directory[2]
                         or meta.st_nlink != 1 or meta.st_size > MAX_FILE
                         or used + meta.st_size > MAX_TOTAL):
                     raise Refusal("log identity, owner, size or link contract invalid")
@@ -130,7 +153,7 @@ def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
         raise Refusal("approved evidence recipient unavailable")
     temps: list[Path] = []
     try:
-        cert = _temp_file(runner)
+        cert = _temp_file(output.parent)
         temps.append(cert)
         cert.write_text(recipient, encoding="ascii")
         der = _execute(["openssl", "x509", "-in", str(cert), "-outform", "DER"])
@@ -140,7 +163,7 @@ def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
         _execute(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
 
         records = _open_logs(logs, validated_log_directory)
-        archive = _temp_file(runner)
+        archive = _temp_file(output.parent)
         temps.append(archive)
         receipt = {
             "schema": "las-private-native-failure-evidence-v1",
@@ -153,7 +176,7 @@ def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
             _add_bytes(bundle, "receipt.json", body)
             for name, data in records:
                 _add_bytes(bundle, name, data)
-        cipher = _temp_file(runner)
+        cipher = _temp_file(output.parent)
         temps.append(cipher)
         _execute(["openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm",
                   "-outform", "DER", "-in", str(archive), "-out", str(cipher), str(cert)])
@@ -170,24 +193,78 @@ def pack_encrypt(logs: Path, runner: Path, output: Path, proof: str,
                 pass
 
 
+def pack_encrypt_protected(logs: Path, runner: Path, proof: str,
+                           recipient: str, recipient_sha256: str) -> tuple[Path, str]:
+    """Seal original logs inside a fresh root-owned sticky-parent spool.
+
+    Public native checkout and test code MUST NOT share this spool's UID or
+    its owner-created inode. The public upload worker can only read ciphertext.
+    Root-compromised host processes remain outside this assurance claim.
+    """
+    if os.geteuid() != 0:
+        raise Refusal("protected native evidence requires separate privileged owner")
+    spool = Path(tempfile.mkdtemp(prefix="las-native-evidence-", dir="/var/tmp"))
+    output = spool / "native.cms"
+    try:
+        digest = pack_encrypt(logs, runner, output, proof, recipient, recipient_sha256)
+        fd = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1):
+                raise Refusal("protected ciphertext inode not owned by operator")
+            os.fchmod(fd, 0o444)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        # The enclosing /var/tmp sticky parent is root-owned, as validated by
+        # _check_inputs. The unprivileged runner may read the file but cannot
+        # rename this root-owned directory or replace the root-owned inode.
+        os.chmod(spool, 0o711)
+        directory_fd = os.open(spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        if hashlib.sha256(output.read_bytes()).hexdigest() != digest:
+            raise Refusal("protected ciphertext changed before publication")
+        return output, digest
+    except BaseException:
+        # Spool is a fresh root-owned directory below a root-owned sticky
+        # parent; it cannot be pathname-rebound by the unprivileged runner.
+        shutil.rmtree(spool)
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--logs-dir", type=Path, required=True)
     parser.add_argument("--runner-temp", type=Path, required=True)
     parser.add_argument("--source-proof", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", type=Path)
+    destination.add_argument("--protected-spool", action="store_true")
     args = parser.parse_args()
+    protected_path = None
     try:
-        digest = pack_encrypt(args.logs_dir, args.runner_temp, args.output,
-                              args.source_proof,
-                              os.environ.get("LAS_NATIVE_RECIPIENT_PEM", ""),
-                              os.environ.get("LAS_NATIVE_RECIPIENT_SHA256", ""))
+        if args.protected_spool:
+            protected_path, digest = pack_encrypt_protected(
+                args.logs_dir, args.runner_temp, args.source_proof,
+                os.environ.get("LAS_NATIVE_RECIPIENT_PEM", ""),
+                os.environ.get("LAS_NATIVE_RECIPIENT_SHA256", ""))
+        else:
+            digest = pack_encrypt(args.logs_dir, args.runner_temp, args.output,
+                                  args.source_proof,
+                                  os.environ.get("LAS_NATIVE_RECIPIENT_PEM", ""),
+                                  os.environ.get("LAS_NATIVE_RECIPIENT_SHA256", ""))
     except Exception:
         # Raw private paths/messages must NEVER escape through Python tracebacks.
         print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=REFUSED", file=sys.stderr)
         return 2
     print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=READY")
     print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_SHA256=" + digest)
+    if protected_path is not None:
+        print("LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH=" + str(protected_path))
     return 0
 
 
