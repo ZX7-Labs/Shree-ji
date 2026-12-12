@@ -195,7 +195,7 @@ class NativeFailureEvidenceTests(unittest.TestCase):
             self.assertEqual(path.stat().st_uid, 0)
             self.assertEqual(path.parent.stat().st_uid, 0)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o444)
-            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o711)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o755)
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
             recovered = subprocess.check_output([
                 "openssl", "cms", "-decrypt", "-inform", "DER",
@@ -213,6 +213,8 @@ from pathlib import Path
 path = Path(sys.argv[1])
 assert path.read_bytes()
 assert path.is_file()
+# upload-artifact glob traversal needs directory listing, not only search.
+assert [child.name for child in path.parent.iterdir()] == ["native.cms"]
 denied = 0
 for work in (lambda: path.open("r+b"),
              lambda: path.unlink(),
