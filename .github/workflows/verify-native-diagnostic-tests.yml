@@ -27,6 +27,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -v
+          # The actual privilege separation property requires root-created spool plus
+          # a separate unprivileged writer. Test it on the real hosted Linux kernel.
+          sudo -n python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -k root_spool -v
           echo "LAS_PUBLIC_DIAGNOSTIC_HELPER_TESTS=PASS"
 
       - name: Independently reproduce and fix public Rust const-generic type inference pattern
