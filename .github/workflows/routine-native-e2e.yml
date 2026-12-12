@@ -235,11 +235,25 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          python3 -I -B tools/native_failure_evidence.py \
-            --logs-dir "$LAS_ROUTINE_NATIVE_LOGS" \
-            --runner-temp "$RUNNER_TEMP" \
-            --source-proof "$LAS_BRIDGE_CHECKOUT_PROOF" \
-            --output "$RUNNER_TEMP/las-native-failure.cms"
+          # The native test runner may share this step's unprivileged UID.
+          # An upload from RUNNER_TEMP is pathname-replaceable by that UID.
+          # Root encrypts from original logs into a brand-new root-owned spool
+          # under the root-owned sticky /var/tmp parent. Upload can only read.
+          sealed="$(sudo -n env \
+            LAS_NATIVE_RECIPIENT_PEM="$LAS_NATIVE_RECIPIENT_PEM" \
+            LAS_NATIVE_RECIPIENT_SHA256="$LAS_NATIVE_RECIPIENT_SHA256" \
+            python3 -I -B tools/native_failure_evidence.py \
+              --logs-dir "$LAS_ROUTINE_NATIVE_LOGS" \
+              --runner-temp "$RUNNER_TEMP" \
+              --source-proof "$LAS_BRIDGE_CHECKOUT_PROOF" \
+              --protected-spool)"
+          printf '%s\n' "$sealed" | grep -Fx 'LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=READY' >/dev/null
+          cipher="$(printf '%s\n' "$sealed" | sed -n 's/^LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH=//p')"
+          [[ "$cipher" =~ ^/var/tmp/las-native-evidence-[a-zA-Z0-9_]+/native\.cms$ ]]
+          test "$(printf '%s\n' "$sealed" | grep -c '^LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH=')" -eq 1
+          # Workflow step-output contains ONLY a root-protected ciphertext path;
+          # the recipient private key and unencrypted trace never leave custody.
+          echo "cipher_path=$cipher" >> "$GITHUB_OUTPUT"
 
       # Public artifact contains AEAD-encrypted CMS ciphertext only.
       # No plaintext output, private source, raw traceback, or private key.
@@ -248,10 +262,26 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: encrypted-native-failure-${{ github.run_id }}
-          path: ${{ runner.temp }}/las-native-failure.cms
+          path: ${{ steps.encrypt_diagnostics.outputs.cipher_path }}
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
+
+
+      # Remove owner-protected ciphertext only AFTER the upload attempt.
+      # On failure inside the helper the privileged spool is self-cleaning.
+      - name: Remove owner-protected encrypted diagnostic spool
+        if: always()
+        shell: bash
+        env:
+          LAS_NATIVE_CIPHER_PATH: ${{ steps.encrypt_diagnostics.outputs.cipher_path }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAS_NATIVE_CIPHER_PATH" ]]; then
+            [[ "$LAS_NATIVE_CIPHER_PATH" =~ ^/var/tmp/las-native-evidence-[a-zA-Z0-9_]+/native\.cms$ ]]
+            sudo -n test -f "$LAS_NATIVE_CIPHER_PATH"
+            sudo -n rm -rf -- "${LAS_NATIVE_CIPHER_PATH%/native.cms}"
+          fi
 
       - name: Remove private checkout and raw logs
         if: always()
