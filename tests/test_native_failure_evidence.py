@@ -281,5 +281,42 @@ assert denied == 3
             shutil.rmtree(runner)
 
 
+    def test_root_spool_cli_reports_only_protected_path_and_digest(self):
+        """The real workflow can pass the helper's root-owned ciphertext path, not a runner-writable alias."""
+        if os.geteuid() != 0:
+            self.skipTest("privileged Linux spool control runs under sudo")
+        import shutil
+
+        (self.logs / "FORMAT.log").write_bytes(b"CONFIDENTIAL RUSTFMT DIFF\n")
+        env = os.environ.copy()
+        env["LAS_NATIVE_RECIPIENT_PEM"] = self.cert.read_text()
+        env["LAS_NATIVE_RECIPIENT_SHA256"] = self.fingerprint
+        out = subprocess.run([
+            sys.executable, "-I", "-B", str(SCRIPT),
+            "--logs-dir", str(self.logs),
+            "--runner-temp", str(self.root),
+            "--source-proof", self.proof,
+            "--protected-spool",
+        ], env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("CONFIDENTIAL RUSTFMT", out.stdout + out.stderr)
+        rows = dict(line.split("=", 1) for line in out.stdout.splitlines())
+        self.assertEqual(set(rows), {
+            "LAS_NATIVE_ENCRYPTED_DIAGNOSTIC",
+            "LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_SHA256",
+            "LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH"})
+        self.assertEqual(rows["LAS_NATIVE_ENCRYPTED_DIAGNOSTIC"], "READY")
+        path = Path(rows["LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH"])
+        try:
+            self.assertEqual(path.parent.parent, Path("/var/tmp"))
+            self.assertEqual(path.name, "native.cms")
+            self.assertEqual(
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                rows["LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_SHA256"])
+        finally:
+            if path.parent.is_dir():
+                shutil.rmtree(path.parent)
+
+
 if __name__ == "__main__":
     unittest.main()
