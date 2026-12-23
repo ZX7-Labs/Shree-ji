@@ -45,8 +45,11 @@ jobs:
           modes = "default|linux|root-ffi|all|release-default|release-all"
           allow = re.compile(rf"(?:CHECK|INTEGRATION|CLIPPY|FORMAT|LINUX|LINUX_CENSUS|(?:TEST|CENSUS)_(?:{modes}))\.log")
           count = 0
-          for name in sorted(os.listdir(directory)):
+          markers = set(os.listdir(directory))
+          for name in sorted(markers):
               if not allow.fullmatch(name):
+                  continue
+              if name + ".failed" not in markers:
                   continue
               fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
               with os.fdopen(fd, "rb") as src:
@@ -80,10 +83,13 @@ jobs:
             test ! -e native-report.cms
           }
           expect_failure
+          touch "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log.failed"
           ln -s "$RUNNER_TEMP/key.pem" "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log"
           expect_failure
           rm "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log"
           echo fixture > "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log"
+          touch "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log.failed" "$LAS_ROUTINE_NATIVE_LOGS/FORMAT.log.failed"
+          echo passing > "$LAS_ROUTINE_NATIVE_LOGS/LINUX.log"
           echo excluded > "$LAS_ROUTINE_NATIVE_LOGS/unrelated.log"
           head -c 3145728 /dev/zero > "$LAS_ROUTINE_NATIVE_LOGS/FORMAT.log"
           RECIPIENT_SHA256="$LAS_BRIDGE_CHECKOUT_PROOF" expect_failure
@@ -94,6 +100,10 @@ jobs:
           cmp recovered/TEST_root-ffi.log "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log"
           grep -Fxq "proof=$LAS_BRIDGE_CHECKOUT_PROOF" recovered/context
           test ! -e recovered/unrelated.log
+          test ! -e recovered/LINUX.log
           grep -aFq '[truncated middle]' recovered/FORMAT.log
           test "$(stat -c %s recovered/FORMAT.log)" -lt 2100000
+          openssl genrsa -out wrong.pem 2048 2>/dev/null
+          if openssl cms -decrypt -binary -inform DER -in native-report.cms -recip cert.pem -inkey wrong.pem -out /dev/null 2>/dev/null; then exit 1; fi
+          rm -f wrong.pem
           echo 'Synthetic round trip and negative controls passed'
