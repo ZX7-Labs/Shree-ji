@@ -1,0 +1,100 @@
+name: Public diagnostic helper synthetic tests (no private access)
+
+on:
+  push:
+    branches: [main, work/d-secure-native-first-error-20261212]
+    paths:
+      - .github/workflows/verify-native-diagnostic-tests.yml
+      - tools/native_failure_evidence.py
+      - tools/const_generic_inference_probe.sh
+      - tests/test_native_failure_evidence.py
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    if: ${{ github.repository == 'ZX7-Labs/Shree-ji' && (github.ref == 'refs/heads/work/d-secure-native-first-error-20261212' || (github.ref == 'refs/heads/main' && github.ref_protected)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout public diagnostic test branch without persistent token
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Run actual Python/OpenSSL owner-encryption positive and negative tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -v
+          # The actual privilege separation property requires root-created spool plus
+          # a separate unprivileged writer. Test it on the real hosted Linux kernel.
+          sudo -n python3 -I -B -m unittest discover -s tests -p test_native_failure_evidence.py -k root_spool -v
+          echo "LAS_PUBLIC_DIAGNOSTIC_HELPER_TESTS=PASS"
+
+
+      # Public synthetic fixture ONLY. This exercise uploads a root-owned CMS
+      # object with the exact pinned action; no private checkout/source/token.
+      - name: Create synthetic protected CMS for real artifact upload smoke
+        id: synthetic_spool
+        if: github.ref == 'refs/heads/work/d-secure-native-first-error-20261212'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/ef-synthetic-recipient.pem"
+          key="$RUNNER_TEMP/ef-synthetic-recipient.key"
+          archive="$RUNNER_TEMP/ef-synthetic-confirm.tar.gz"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj /CN=Harmless-Owner-Spool-Test -keyout "$key" -out "$cert" \
+            >/dev/null 2>&1
+          fingerprint="$(openssl x509 -in "$cert" -outform DER | sha256sum | cut -d' ' -f1)"
+          logs="$RUNNER_TEMP/las-native.synthetic${GITHUB_RUN_ATTEMPT}"
+          mkdir -m 0700 "$logs"
+          printf 'HARMLESS-SYNTHETIC-CHECK\n' > "$logs/CHECK.log"
+          sealed="$(sudo -n env \
+            LAS_NATIVE_RECIPIENT_PEM="$(cat "$cert")" \
+            LAS_NATIVE_RECIPIENT_SHA256="$fingerprint" \
+            python3 -I -B tools/native_failure_evidence.py \
+              --logs-dir "$logs" \
+              --runner-temp "$RUNNER_TEMP" \
+              --source-proof "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+              --protected-spool)"
+          printf '%s\n' "$sealed" | grep -Fx 'LAS_NATIVE_ENCRYPTED_DIAGNOSTIC=READY' >/dev/null
+          cipher="$(printf '%s\n' "$sealed" | sed -n 's/^LAS_NATIVE_ENCRYPTED_DIAGNOSTIC_PATH=//p')"
+          [[ "$cipher" =~ ^/var/tmp/las-native-evidence-[a-zA-Z0-9_]+/native\.cms$ ]]
+          echo "cipher_path=$cipher" >> "$GITHUB_OUTPUT"
+          openssl cms -decrypt -inform DER -in "$cipher" \
+            -recip "$cert" -inkey "$key" -out "$archive" >/dev/null 2>&1
+          tar -xOf "$archive" CHECK.log | grep -Fx HARMLESS-SYNTHETIC-CHECK >/dev/null
+          rm -f -- "$cert" "$key" "$archive"
+          echo 'LAS_PUBLIC_ROOT_PROTECTED_CMS=PASS'
+
+      - name: Test actual read-only root spool upload via pinned artifact action
+        if: github.ref == 'refs/heads/work/d-secure-native-first-error-20261212'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-protected-cms-${{ github.run_id }}
+          path: ${{ steps.synthetic_spool.outputs.cipher_path }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Clean protected synthetic spool after artifact smoke
+        if: always() && github.ref == 'refs/heads/work/d-secure-native-first-error-20261212'
+        env:
+          SYNTHETIC_CMS: ${{ steps.synthetic_spool.outputs.cipher_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$SYNTHETIC_CMS" ]]; then
+            [[ "$SYNTHETIC_CMS" =~ ^/var/tmp/las-native-evidence-[a-zA-Z0-9_]+/native\.cms$ ]]
+            sudo -n rm -rf -- "${SYNTHETIC_CMS%/native.cms}"
+          fi
+
+      - name: Independently reproduce and fix public Rust const-generic type inference pattern
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal
+          bash tools/const_generic_inference_probe.sh
