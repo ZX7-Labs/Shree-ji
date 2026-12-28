@@ -185,6 +185,7 @@ jobs:
           sha256sum native-report.cms | cut -d' ' -f1 > encrypted.sha
           rm -f seal.sh
       - name: Upload only the synthetic ciphertext
+        id: synthetic
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: synthetic-report-${{ github.run_id }}-${{ github.run_attempt }}
@@ -193,11 +194,20 @@ jobs:
           if-no-files-found: error
           compression-level: 0
       - name: Remove original ciphertext
-        run: rm "$RUNNER_TEMP/native-report.cms"
+        env:
+          UPLOADED_ID: ${{ steps.synthetic.outputs.artifact-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]]
+          rm "$RUNNER_TEMP/native-report.cms"
+          # Give the artifact listing time to reflect this upload.
+          sleep 5
       - name: Fetch the artifact for recovery
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
-          name: synthetic-report-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ steps.synthetic.outputs.artifact-id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/retrieved
       - name: Verify recovered synthetic evidence
         shell: bash
