@@ -162,7 +162,20 @@ jobs:
               echo "LAS_ROUTINE_NATIVE_$name=FAIL"
               echo "LAS_ROUTINE_NATIVE_${name}_EXIT=$rc"
               # Only fixed classifications and digests are public; never raw lines.
-              if grep -Eq 'requires gprbuild|failed to launch.*gprbuild|gprbuild: command not found' "$logdir/$name.log"; then
+              # Static hints only. Never print matched text or evaluate a log.
+              if grep -aEiq 'no space left on device|disk quota exceeded' "$logdir/$name.log"; then
+                kind=STORAGE_EXHAUSTED
+              elif grep -aEiq 'stack overflow|overflowed its stack' "$logdir/$name.log"; then
+                kind=STACK_OVERFLOW
+              elif grep -aEq 'signal: 9, SIGKILL|killed by signal 9' "$logdir/$name.log"; then
+                kind=PROCESS_KILLED
+              elif grep -aEq 'rustc unexpectedly panicked|internal compiler error' "$logdir/$name.log"; then
+                kind=COMPILER_PANIC
+              elif grep -aEq 'undefined reference to|undefined symbol:|unresolved external symbol' "$logdir/$name.log"; then
+                kind=UNRESOLVED_SYMBOL
+              elif grep -aEq '^error: linking with |^error: linker .* not found|cannot find -l' "$logdir/$name.log"; then
+                kind=LINK_FAILURE
+              elif grep -Eq 'requires gprbuild|failed to launch.*gprbuild|gprbuild: command not found' "$logdir/$name.log"; then
                 kind=ADA_TOOLCHAIN_MISSING
               elif grep -Eq 'Root Authority Ada bridge build failed|gprbuild:.*(failed|error)' "$logdir/$name.log"; then
                 kind=ADA_BUILD_FAILURE
@@ -172,6 +185,14 @@ jobs:
                 kind=TEST_FAILURE
               elif grep -Eq 'Operation not permitted|Permission denied' "$logdir/$name.log"; then
                 kind=HOST_PERMISSION
+              elif grep -aEq '^error: failed to run custom build command' "$logdir/$name.log"; then
+                kind=BUILD_SCRIPT_FAILURE
+              elif [[ "$name" == CLIPPY ]] && grep -aEq 'clippy::|rust-clippy/master/index.html|rust-lang.github.io/rust-clippy/' "$logdir/$name.log"; then
+                kind=CLIPPY_LINT
+              elif [[ "$name" == FORMAT ]] && grep -aEq '^Diff in ' "$logdir/$name.log"; then
+                kind=FORMAT_DIFF
+              elif grep -aEq 'process did not exit successfully|^error: test failed' "$logdir/$name.log"; then
+                kind=PROCESS_FAILURE
               else
                 kind=UNCLASSIFIED
               fi
