@@ -1,0 +1,242 @@
+name: Synthetic diagnostic retention checks
+on:
+  push:
+    branches: [review/native-failure-retention-20261223]
+    paths: [.github/workflows/native-retention-check.yml]
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check bounded diagnostic labels and unchanged phase exit codes
+        shell: bash
+        run: |
+          set -euo pipefail
+          logdir="$(mktemp -d)"
+          trap 'rm -rf -- "$logdir"' EXIT
+          phase() {
+            local name="$1" rc kind
+            shift
+            if "$@" > "$logdir/$name.log" 2>&1; then
+              echo "LAS_ROUTINE_NATIVE_$name=PASS"
+            else
+              rc=$?
+              touch "$logdir/$name.log.failed"
+              echo "LAS_ROUTINE_NATIVE_$name=FAIL"
+              echo "LAS_ROUTINE_NATIVE_${name}_EXIT=$rc"
+              # Only fixed classifications and digests are public; never raw lines.
+              # Static hints only. Never print matched text or evaluate a log.
+              if grep -aEiq 'no space left on device|disk quota exceeded' "$logdir/$name.log"; then
+                kind=STORAGE_EXHAUSTED
+              elif grep -aEiq 'stack overflow|overflowed its stack' "$logdir/$name.log"; then
+                kind=STACK_OVERFLOW
+              elif grep -aEq 'signal: 9, SIGKILL|killed by signal 9' "$logdir/$name.log"; then
+                kind=PROCESS_KILLED
+              elif grep -aEq 'rustc unexpectedly panicked|internal compiler error' "$logdir/$name.log"; then
+                kind=COMPILER_PANIC
+              elif grep -aEq 'undefined reference to|undefined symbol:|unresolved external symbol' "$logdir/$name.log"; then
+                kind=UNRESOLVED_SYMBOL
+              elif grep -aEq '^error: linking with |^error: linker .* not found|cannot find -l' "$logdir/$name.log"; then
+                kind=LINK_FAILURE
+              elif grep -Eq 'requires gprbuild|failed to launch.*gprbuild|gprbuild: command not found' "$logdir/$name.log"; then
+                kind=ADA_TOOLCHAIN_MISSING
+              elif grep -Eq 'Root Authority Ada bridge build failed|gprbuild:.*(failed|error)' "$logdir/$name.log"; then
+                kind=ADA_BUILD_FAILURE
+              elif grep -Eq '^error\[E[0-9]{4}\]:' "$logdir/$name.log"; then
+                kind=RUST_COMPILER_ERROR
+              elif grep -Eq 'test result: FAILED' "$logdir/$name.log"; then
+                kind=TEST_FAILURE
+              elif grep -Eq 'Operation not permitted|Permission denied' "$logdir/$name.log"; then
+                kind=HOST_PERMISSION
+              elif grep -aEq '^error: failed to run custom build command' "$logdir/$name.log"; then
+                kind=BUILD_SCRIPT_FAILURE
+              elif [[ "$name" == CLIPPY ]] && grep -aEq 'clippy::|rust-clippy/master/index.html|rust-lang.github.io/rust-clippy/' "$logdir/$name.log"; then
+                kind=CLIPPY_LINT
+              elif [[ "$name" == FORMAT ]] && grep -aEq '^Diff in ' "$logdir/$name.log"; then
+                kind=FORMAT_DIFF
+              elif grep -aEq 'process did not exit successfully|^error: test failed' "$logdir/$name.log"; then
+                kind=PROCESS_FAILURE
+              else
+                kind=UNCLASSIFIED
+              fi
+              echo "LAS_ROUTINE_NATIVE_${name}_CLASS=$kind"
+              echo "LAS_ROUTINE_NATIVE_${name}_LOG_SHA256=$(sha256sum "$logdir/$name.log" | cut -d' ' -f1)"
+              return "$rc"
+            fi
+          }
+          fail_fixture() {
+            printf '%s\n' "$1" >&2
+            return 101
+          }
+          expect_class() {
+            local label="$1" hint="$2" expected="$3" result rc=0
+            result="$(phase "$label" fail_fixture "$hint")" || rc=$?
+            test "$rc" = 101
+            test -f "$logdir/$label.log.failed"
+            grep -Fxq "LAS_ROUTINE_NATIVE_${label}_CLASS=$expected" <<< "$result"
+            grep -Fxq "LAS_ROUTINE_NATIVE_${label}_EXIT=101" <<< "$result"
+            [[ "$result" != *hidden* ]]
+          }
+          expect_class FORMAT 'Diff in hidden:4:' FORMAT_DIFF
+          expect_class CLIPPY 'note: clippy::hidden' CLIPPY_LINT
+          expect_class TEST_all 'error: linking with hidden' LINK_FAILURE
+          expect_class TEST_all 'error: linking with hidden: undefined reference to hidden' UNRESOLVED_SYMBOL
+          expect_class CHECK 'error[E1234]: hidden' RUST_COMPILER_ERROR
+          expect_class CHECK 'error: failed to run custom build command hidden' BUILD_SCRIPT_FAILURE
+          expect_class TEST_all 'error: process did not exit successfully hidden' PROCESS_FAILURE
+          expect_class TEST_all 'signal: 9, SIGKILL: hidden' PROCESS_KILLED
+          expect_class TEST_all 'thread hidden has overflowed its stack' STACK_OVERFLOW
+          expect_class CHECK 'internal compiler error hidden' COMPILER_PANIC
+          expect_class LINUX 'No space left on device hidden' STORAGE_EXHAUSTED
+          expect_class TEST_all 'test result: FAILED hidden' TEST_FAILURE
+          expect_class TEST_all 'Diff in hidden:4:' UNCLASSIFIED
+          expect_class FORMAT '::warning::hidden' UNCLASSIFIED
+          expect_class LINUX 'Permission denied hidden' HOST_PERMISSION
+          test "$(phase INTEGRATION true)" = 'LAS_ROUTINE_NATIVE_INTEGRATION=PASS'
+          test ! -e "$logdir/INTEGRATION.log.failed"
+          echo 'Fixed diagnostic controls passed'
+      - name: Exercise disposable recipient and synthetic logs only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:3072 -nodes -days 3 -subj /CN=fixture -keyout key.pem -out cert.pem 2>/dev/null
+          export RECIPIENT_PEM="$(cat cert.pem)"
+          export RECIPIENT_SHA256="$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1)"
+          export LAS_BRIDGE_CHECKOUT_PROOF="$(printf fixture | sha256sum | cut -d' ' -f1)"
+          export LAS_ROUTINE_NATIVE_LOGS="$(mktemp -d "$RUNNER_TEMP/las-native.XXXXXXXX")"
+          cat >seal.sh <<'SHELL'
+          set -euo pipefail
+          umask 077
+          [[ "$LAS_ROUTINE_NATIVE_LOGS" =~ ^"$RUNNER_TEMP"/las-native\.[a-zA-Z0-9]{8}$ ]]
+          [[ "$LAS_BRIDGE_CHECKOUT_PROOF" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$RECIPIENT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          stage="$(mktemp -d "$RUNNER_TEMP/diagnostic.XXXXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          printf '%s\n' "$RECIPIENT_PEM" | openssl x509 -out "$stage/recipient.pem"
+          cert="$stage/recipient.pem"
+          actual="$(openssl x509 -in "$cert" -outform DER | sha256sum | cut -d' ' -f1)"
+          [[ "$actual" == "$RECIPIENT_SHA256" ]]
+          openssl verify -auth_level 2 -trusted "$cert" "$cert" >/dev/null
+          openssl x509 -in "$cert" -checkend 86400 -noout >/dev/null
+          mkdir "$stage/data"
+          printf 'proof=%s\ncontroller=%s\nrun=%s\nattempt=%s\n' "$LAS_BRIDGE_CHECKOUT_PROOF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$stage/data/context"
+          python3 -I -B - "$LAS_ROUTINE_NATIVE_LOGS" "$stage/data" <<'PY'
+          import os, re, stat, sys
+          from pathlib import Path
+          directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          dest = Path(sys.argv[2])
+          modes = "default|linux|root-ffi|all|release-default|release-all"
+          allow = re.compile(rf"(?:CHECK|INTEGRATION|CLIPPY|FORMAT|LINUX|LINUX_CENSUS|(?:TEST|CENSUS)_(?:{modes}))\.log")
+          count = 0
+          markers = set(os.listdir(directory))
+          for name in sorted(markers):
+              if not allow.fullmatch(name):
+                  continue
+              if name + ".failed" not in markers:
+                  continue
+              fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+              with os.fdopen(fd, "rb") as src:
+                  info = os.fstat(fd)
+                  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                      raise ValueError("unexpected file type")
+                  size = info.st_size
+                  with (dest / name).open("xb") as out:
+                      out.write(src.read(min(size, 1048576)))
+                      if size > 1048576:
+                          offset = max(1048576, size - 1048576)
+                          if offset > 1048576:
+                              out.write(b"\n[truncated middle]\n")
+                          src.seek(offset)
+                          out.write(src.read(1048576))
+                  count += 1
+          os.close(directory)
+          if not count:
+              raise ValueError("no phase logs")
+          PY
+          tar -C "$stage/data" -czf "$stage/report.tgz" .
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$stage/report.tgz" -out "$stage/report.cms" -recip "$cert" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$stage/report.cms"
+          mv -T "$stage/report.cms" "$RUNNER_TEMP/native-report.cms"
+          printf 'NATIVE_REPORT_SHA256=%s\n' "$(sha256sum "$RUNNER_TEMP/native-report.cms" | cut -d' ' -f1)"
+          SHELL
+          expect_failure() {
+            if bash seal.sh >/dev/null 2>&1; then exit 1; fi
+            test ! -e native-report.cms
+          }
+          expect_failure
+          touch "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log.failed"
+          ln -s "$RUNNER_TEMP/key.pem" "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log"
+          expect_failure
+          rm "$LAS_ROUTINE_NATIVE_LOGS/CHECK.log"
+          echo fixture > "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log"
+          touch "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log.failed" "$LAS_ROUTINE_NATIVE_LOGS/FORMAT.log.failed"
+          echo passing > "$LAS_ROUTINE_NATIVE_LOGS/LINUX.log"
+          echo excluded > "$LAS_ROUTINE_NATIVE_LOGS/unrelated.log"
+          head -c 3145728 /dev/zero > "$LAS_ROUTINE_NATIVE_LOGS/FORMAT.log"
+          RECIPIENT_SHA256="$LAS_BRIDGE_CHECKOUT_PROOF" expect_failure
+          bash seal.sh
+          echo "LAS_BRIDGE_CHECKOUT_PROOF=$LAS_BRIDGE_CHECKOUT_PROOF" >> "$GITHUB_ENV"
+          echo "LAS_ROUTINE_NATIVE_LOGS=$LAS_ROUTINE_NATIVE_LOGS" >> "$GITHUB_ENV"
+          sha256sum native-report.cms | cut -d' ' -f1 > encrypted.sha
+          rm -f seal.sh
+      - name: Upload only the synthetic ciphertext
+        id: synthetic
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-report.cms
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Remove original ciphertext
+        env:
+          UPLOADED_ID: ${{ steps.synthetic.outputs.artifact-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]]
+          rm "$RUNNER_TEMP/native-report.cms"
+          # Give the artifact listing time to reflect this upload.
+          sleep 5
+      - name: Fetch the artifact for recovery
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          artifact-ids: ${{ steps.synthetic.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/retrieved
+      - name: Verify recovered synthetic evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$(find retrieved -mindepth 1 | wc -l)" = 1
+          mv retrieved/native-report.cms .
+          test "$(sha256sum native-report.cms | cut -d' ' -f1)" = "$(cat encrypted.sha)"
+          openssl cms -decrypt -binary -inform DER -in native-report.cms -recip cert.pem -inkey key.pem -out bundle.tgz
+          mkdir recovered
+          tar -C recovered -xzf bundle.tgz
+          cmp recovered/TEST_root-ffi.log "$LAS_ROUTINE_NATIVE_LOGS/TEST_root-ffi.log"
+          grep -Fxq "proof=$LAS_BRIDGE_CHECKOUT_PROOF" recovered/context
+          test ! -e recovered/unrelated.log
+          test ! -e recovered/LINUX.log
+          grep -aFq '[truncated middle]' recovered/FORMAT.log
+          test "$(stat -c %s recovered/FORMAT.log)" -lt 2100000
+          openssl genrsa -out wrong.pem 2048 2>/dev/null
+          if openssl cms -decrypt -binary -inform DER -in native-report.cms -recip cert.pem -inkey wrong.pem -out /dev/null 2>/dev/null; then exit 1; fi
+          rm -f wrong.pem
+          echo 'Synthetic round trip and negative controls passed'
+      - name: Discard the disposable fixture keys and logs
+        if: always()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          rm -f key.pem cert.pem native-report.cms bundle.tgz wrong.pem encrypted.sha seal.sh
+          rm -rf recovered retrieved
+          if [[ "${LAS_ROUTINE_NATIVE_LOGS:-}" =~ ^"$RUNNER_TEMP"/las-native\.[a-zA-Z0-9]{8}$ ]]; then
+            rm -rf -- "$LAS_ROUTINE_NATIVE_LOGS"
+          fi

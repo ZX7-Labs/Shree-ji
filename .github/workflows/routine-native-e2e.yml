@@ -142,6 +142,7 @@ jobs:
           printf 'GPRBUILD=%s\n' "$RUNNER_TEMP/gprbuild-via-alire" >> "$GITHUB_ENV"
 
       - name: Run native integration and matrix
+        id: matrix
         shell: bash
         env:
           RUSTFLAGS: -Dwarnings
@@ -157,10 +158,24 @@ jobs:
               echo "LAS_ROUTINE_NATIVE_$name=PASS"
             else
               rc=$?
+              touch "$logdir/$name.log.failed"
               echo "LAS_ROUTINE_NATIVE_$name=FAIL"
               echo "LAS_ROUTINE_NATIVE_${name}_EXIT=$rc"
               # Only fixed classifications and digests are public; never raw lines.
-              if grep -Eq 'requires gprbuild|failed to launch.*gprbuild|gprbuild: command not found' "$logdir/$name.log"; then
+              # Static hints only. Never print matched text or evaluate a log.
+              if grep -aEiq 'no space left on device|disk quota exceeded' "$logdir/$name.log"; then
+                kind=STORAGE_EXHAUSTED
+              elif grep -aEiq 'stack overflow|overflowed its stack' "$logdir/$name.log"; then
+                kind=STACK_OVERFLOW
+              elif grep -aEq 'signal: 9, SIGKILL|killed by signal 9' "$logdir/$name.log"; then
+                kind=PROCESS_KILLED
+              elif grep -aEq 'rustc unexpectedly panicked|internal compiler error' "$logdir/$name.log"; then
+                kind=COMPILER_PANIC
+              elif grep -aEq 'undefined reference to|undefined symbol:|unresolved external symbol' "$logdir/$name.log"; then
+                kind=UNRESOLVED_SYMBOL
+              elif grep -aEq '^error: linking with |^error: linker .* not found|cannot find -l' "$logdir/$name.log"; then
+                kind=LINK_FAILURE
+              elif grep -Eq 'requires gprbuild|failed to launch.*gprbuild|gprbuild: command not found' "$logdir/$name.log"; then
                 kind=ADA_TOOLCHAIN_MISSING
               elif grep -Eq 'Root Authority Ada bridge build failed|gprbuild:.*(failed|error)' "$logdir/$name.log"; then
                 kind=ADA_BUILD_FAILURE
@@ -170,6 +185,14 @@ jobs:
                 kind=TEST_FAILURE
               elif grep -Eq 'Operation not permitted|Permission denied' "$logdir/$name.log"; then
                 kind=HOST_PERMISSION
+              elif grep -aEq '^error: failed to run custom build command' "$logdir/$name.log"; then
+                kind=BUILD_SCRIPT_FAILURE
+              elif [[ "$name" == CLIPPY ]] && grep -aEq 'clippy::|rust-clippy/master/index.html|rust-lang.github.io/rust-clippy/' "$logdir/$name.log"; then
+                kind=CLIPPY_LINT
+              elif [[ "$name" == FORMAT ]] && grep -aEq '^Diff in ' "$logdir/$name.log"; then
+                kind=FORMAT_DIFF
+              elif grep -aEq 'process did not exit successfully|^error: test failed' "$logdir/$name.log"; then
+                kind=PROCESS_FAILURE
               else
                 kind=UNCLASSIFIED
               fi
@@ -182,6 +205,7 @@ jobs:
           phase CHECK cargo +1.98.1 check --locked --all-targets --all-features || status=1
             if phase INTEGRATION cargo +1.98.1 test --locked --all-features --lib deterministic_proposal_crosses_linux_session_and_original_ada_guardian_root -- --test-threads=1; then
               if [[ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$logdir/INTEGRATION.log")" != 1 ]]; then
+                touch "$logdir/INTEGRATION.log.failed"
                 echo "LAS_ROUTINE_NATIVE_INTEGRATION_CENSUS=FAIL"
                 status=1
               fi
@@ -198,8 +222,8 @@ jobs:
                 release-all) args=(--release --lib --all-features) ;;
               esac
               if phase "TEST_$mode" cargo +1.98.1 test --locked "${args[@]}" -- --test-threads=1; then
-                python3 -I -B tools/verification/canonical_rust_suite_policy.py --mode suite "$logdir/TEST_$mode.log" > "$logdir/CENSUS_$mode.log" 2>&1 || status=1
-                grep -E '^LAS_NATIVE_SUITE_EXECUTED=[1-9][0-9]*$' "$logdir/CENSUS_$mode.log" || status=1
+                python3 -I -B tools/verification/canonical_rust_suite_policy.py --mode suite "$logdir/TEST_$mode.log" > "$logdir/CENSUS_$mode.log" 2>&1 || { status=1; touch "$logdir/CENSUS_$mode.log.failed" "$logdir/TEST_$mode.log.failed"; }
+                grep -E '^LAS_NATIVE_SUITE_EXECUTED=[1-9][0-9]*$' "$logdir/CENSUS_$mode.log" || { status=1; touch "$logdir/CENSUS_$mode.log.failed" "$logdir/TEST_$mode.log.failed"; }
               else
                 status=1
               fi
@@ -220,6 +244,93 @@ jobs:
             echo "LAS_ROUTINE_NATIVE_GATE=FAIL"
           fi
           exit "$status"
+
+      # Retain only encrypted failure evidence. No recipient private key on this runner.
+      - name: Seal failed native phases for the owner
+        id: seal
+        if: ${{ failure() && steps.matrix.outcome == 'failure' && env.LAS_ROUTINE_NATIVE_LOGS != '' }}
+        shell: bash
+        env:
+          RECIPIENT_PEM: ${{ vars.NATIVE_REPORT_RECIPIENT_PEM }}
+          RECIPIENT_SHA256: ${{ vars.NATIVE_REPORT_RECIPIENT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RECIPIENT_PEM" || -z "$RECIPIENT_SHA256" ]]; then
+            echo "NATIVE_REPORT=RECIPIENT_NOT_CONFIGURED"
+            exit 1
+          fi
+          if ! /bin/bash --noprofile --norc 2>/dev/null <<'SEAL'
+          set -euo pipefail
+          umask 077
+          [[ "$LAS_ROUTINE_NATIVE_LOGS" =~ ^"$RUNNER_TEMP"/las-native\.[a-zA-Z0-9]{8}$ ]]
+          [[ "$LAS_BRIDGE_CHECKOUT_PROOF" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$RECIPIENT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          stage="$(mktemp -d "$RUNNER_TEMP/diagnostic.XXXXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          printf '%s\n' "$RECIPIENT_PEM" | openssl x509 -out "$stage/recipient.pem"
+          cert="$stage/recipient.pem"
+          actual="$(openssl x509 -in "$cert" -outform DER | sha256sum | cut -d' ' -f1)"
+          [[ "$actual" == "$RECIPIENT_SHA256" ]]
+          openssl verify -auth_level 2 -trusted "$cert" "$cert" >/dev/null
+          openssl x509 -in "$cert" -checkend 86400 -noout >/dev/null
+          mkdir "$stage/data"
+          printf 'proof=%s\ncontroller=%s\nrun=%s\nattempt=%s\n' "$LAS_BRIDGE_CHECKOUT_PROOF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$stage/data/context"
+          python3 -I -B - "$LAS_ROUTINE_NATIVE_LOGS" "$stage/data" <<'PY'
+          import os, re, stat, sys
+          from pathlib import Path
+          directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          dest = Path(sys.argv[2])
+          modes = "default|linux|root-ffi|all|release-default|release-all"
+          allow = re.compile(rf"(?:CHECK|INTEGRATION|CLIPPY|FORMAT|LINUX|LINUX_CENSUS|(?:TEST|CENSUS)_(?:{modes}))\.log")
+          count = 0
+          markers = set(os.listdir(directory))
+          for name in sorted(markers):
+              if not allow.fullmatch(name):
+                  continue
+              if name + ".failed" not in markers:
+                  continue
+              fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+              with os.fdopen(fd, "rb") as src:
+                  info = os.fstat(fd)
+                  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                      raise ValueError("unexpected file type")
+                  size = info.st_size
+                  with (dest / name).open("xb") as out:
+                      out.write(src.read(min(size, 1048576)))
+                      if size > 1048576:
+                          offset = max(1048576, size - 1048576)
+                          if offset > 1048576:
+                              out.write(b"\n[truncated middle]\n")
+                          src.seek(offset)
+                          out.write(src.read(1048576))
+                  count += 1
+          os.close(directory)
+          if not count:
+              raise ValueError("no phase logs")
+          PY
+          tar -C "$stage/data" -czf "$stage/report.tgz" .
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$stage/report.tgz" -out "$stage/report.cms" -recip "$cert" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$stage/report.cms"
+          mv -T "$stage/report.cms" "$RUNNER_TEMP/native-report.cms"
+          printf 'NATIVE_REPORT_SHA256=%s\n' "$(sha256sum "$RUNNER_TEMP/native-report.cms" | cut -d' ' -f1)"
+          SEAL
+          then
+            echo 'NATIVE_REPORT=SEAL_FAILED'
+            exit 1
+          fi
+          echo 'sealed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Retain the sealed report for seven days
+        if: ${{ failure() && steps.seal.outcome == 'success' && steps.seal.outputs.sealed == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-report.cms
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Remove private checkout and raw logs
         if: always()
